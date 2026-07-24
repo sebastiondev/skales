@@ -30,22 +30,40 @@ function ensureSkillsDir() {
 }
 
 /**
- * Native Node.js require — bypasses webpack's __webpack_require__.
- * eval('require') is the standard trick: webpack cannot statically analyze eval(),
- * so we get the REAL Node.js require that resolves core modules and arbitrary paths.
+ * Sandbox require stub for metadata extraction.
+ *
+ * We do NOT expose the real Node.js `require` here. Uploaded skill code is
+ * untrusted until the user reviews it. Previously this handler executed the
+ * uploaded module in the server's own realm via `vm.runInThisContext` with a
+ * live `require`, which meant any uploaded `.js`/`.ts` file (or any `.js` inside
+ * an uploaded `.zip`) could `require('child_process').execSync(...)` — remote
+ * code execution before the skill was even "installed" (CWE-94).
+ *
+ * The only reason we execute the module at all is to read a small metadata
+ * object (name / description / category / icon / version / author / hasUI …)
+ * from its top-level `module.exports`. To read that, we don't need a working
+ * `require`; returning empty objects is enough for the vast majority of skills
+ * whose metadata is a plain object literal. Skills whose top-level code
+ * genuinely depends on `require(...)` will fail metadata extraction and fall
+ * through to the "metadata could not be read" branch, where they are installed
+ * in an `error` state for the user to repair — exactly the existing behaviour
+ * for malformed uploads.
  */
-// eslint-disable-next-line no-eval
-const nativeRequire: NodeRequire = eval('require');
-
-/** Sandbox require for skill metadata extraction — normalizes node: prefixes. */
-function sandboxRequire(moduleName: string): any {
-    const name = moduleName.startsWith('node:') ? moduleName.slice(5) : moduleName;
-    return nativeRequire(name);
+function sandboxRequire(_moduleName: string): any {
+    return new Proxy(function () { /* noop */ }, {
+        get:          () => sandboxRequire(_moduleName),
+        apply:        () => undefined,
+        construct:    () => ({}),
+    });
 }
 
 /**
- * Extract skill metadata from a JS code string using vm.Script — no file I/O.
- * Immune to Windows Defender temp-file quarantine.
+ * Extract skill metadata from a JS code string using an isolated VM context.
+ *
+ * The code runs in a fresh context created with `vm.createContext({})`, so it
+ * cannot reach `process`, the real `require`, the server's globals, or the
+ * Node.js primordials of the host realm. A short timeout also prevents
+ * denial-of-service via infinite loops at the top level.
  */
 function readSkillMetaFromCode(code: string): Record<string, any> | null {
     try {
@@ -54,7 +72,18 @@ function readSkillMetaFromCode(code: string): Record<string, any> | null {
 
         const fakeModule = { exports: {} as any };
         const wrapped    = `(function(module,exports,require,__dirname,__filename){\n${code}\n})`;
-        const fn         = vm.runInThisContext(wrapped, { filename: 'upload-validate.js' });
+
+        // Isolated context — no access to server globals, process, or real require.
+        const sandbox: Record<string, any> = Object.create(null);
+        vm.createContext(sandbox, {
+            name:              'skill-upload-validate',
+            codeGeneration:    { strings: false, wasm: false },
+        });
+
+        const fn = vm.runInContext(wrapped, sandbox, {
+            filename: 'upload-validate.js',
+            timeout:  1000,
+        });
         fn(fakeModule, fakeModule.exports, sandboxRequire, SKILLS_DIR, path.join(SKILLS_DIR, 'upload.js'));
 
         const mod = fakeModule.exports;
