@@ -56,9 +56,12 @@ export async function POST(req: NextRequest) {
         fs.mkdirSync(path.dirname(INBOX_FILE), { recursive: true });
         fs.writeFileSync(INBOX_FILE, JSON.stringify(inbox.slice(-100), null, 2));
 
-        // Fire-and-forget: forward to Skales brain via chat API
-        const host = req.headers.get('host') || 'localhost:3000';
-        fetch(`http://${host}/api/chat`, {
+        // Fire-and-forget: forward to Skales brain via chat API.
+        // Use a fixed loopback base URL — never trust the incoming Host header,
+        // which an attacker could spoof to cause SSRF (CWE-918).
+        const port = process.env.PORT || '3000';
+        const chatUrl = `http://127.0.0.1:${port}/api/chat`;
+        fetch(chatUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
